@@ -1,4 +1,4 @@
-import { Buffer } from 'node:buffer';
+import { createHmac } from 'node:crypto';
 import type { APIRoute } from 'astro';
 import { createClient } from '@supabase/supabase-js';
 import { getVarianLokal } from '../../lib/katalog';
@@ -113,82 +113,83 @@ export const POST: APIRoute = async ({ request }) => {
       return json({ error: 'Pesanan belum berhasil disimpan. Coba lagi.' }, 500);
     }
 
-    const serverKey = import.meta.env.MIDTRANS_SERVER_KEY;
-if (!serverKey) {
-  return json({ error: 'Server Key Sandbox belum terbaca.' }, 500);
-}
+        const merchantCode = import.meta.env.DUITKU_MERCHANT_CODE;
+    const apiKey = import.meta.env.DUITKU_API_KEY;
+    const baseUrl = import.meta.env.DUITKU_BASE_URL;
+    if (!merchantCode || !apiKey || !baseUrl) {
+      return json({ error: 'Konfigurasi Duitku belum terbaca.' }, 500);
+    }
 
-const itemDetails = variants.map((v) => ({
-  id: v.id,
-  price: Number(v.price),
-  quantity: qtyByVariant.get(v.id)!,
-  name: String(v.name).slice(0, 50),
-}));
+    const itemDetails = variants.map((v) => ({
+      name: String(v.name).slice(0, 50),
+      price: Number(v.price),
+      quantity: qtyByVariant.get(v.id)!,
+    }));
+    if (shippingFee > 0) {
+      itemDetails.push({ name: 'Ongkos kirim', price: shippingFee, quantity: 1 });
+    }
 
-if (shippingFee > 0) {
-  itemDetails.push({
-    id: 'ongkir',
-    price: shippingFee,
-    quantity: 1,
-    name: 'Ongkos kirim',
-  });
-}
+    const timestamp = Date.now().toString();
+    const signature = createHmac('sha256', apiKey)
+      .update(merchantCode + timestamp)
+      .digest('hex');
 
-const finishUrl = new URL('/lacak-pesanan', request.url);
-finishUrl.searchParams.set('orderNo', order.order_no);
+    const returnUrl = new URL('/lacak-pesanan', import.meta.env.SITE);
+    returnUrl.searchParams.set('orderNo', order.order_no);
+    const callbackUrl = new URL('/api/duitku-callback', import.meta.env.SITE);
 
-const snapResponse = await fetch(
-  'https://app.sandbox.midtrans.com/snap/v1/transactions',
-  {
-    method: 'POST',
-    headers: {
-      Authorization: `Basic ${Buffer.from(`${serverKey}:`).toString('base64')}`,
-      'Content-Type': 'application/json',
-      Accept: 'application/json',
-    },
-    body: JSON.stringify({
-      transaction_details: {
-        order_id: order.order_no,
-        gross_amount: Number(order.total),
+    const customerName = String(body.customer_name).trim();
+    const customerEmail =
+      String(body.customer_email ?? '').trim() || 'pesanan@dqueenflorist.shop';
+
+    const duitkuResponse = await fetch(`${baseUrl}/api/merchant/createInvoice`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-duitku-signature': signature,
+        'x-duitku-timestamp': timestamp,
+        'x-duitku-merchantcode': merchantCode,
       },
-      customer_details: {
-        first_name: String(body.customer_name).trim(),
-        phone: String(body.customer_phone).trim(),
-      },
-      item_details: itemDetails,
-      callbacks: { finish: finishUrl.toString() },
-    }),
-  }
-);
+      body: JSON.stringify({
+        paymentAmount: Number(order.total),
+        merchantOrderId: order.order_no,
+        productDetails: `Pesanan ${order.order_no} - dQueen Florist`,
+        customerVaName: customerName.slice(0, 20),
+        email: customerEmail,
+        phoneNumber: String(body.customer_phone).trim(),
+        itemDetails,
+        callbackUrl: callbackUrl.toString(),
+        returnUrl: returnUrl.toString(),
+        expiryPeriod: 60,
+      }),
+    });
 
-const snap = await snapResponse.json();
+    const duitku = await duitkuResponse.json().catch(() => ({}));
+    console.error('Duitku response:', duitkuResponse.status, JSON.stringify(duitku));
 
-console.error('Midtrans response:', snapResponse.status, JSON.stringify(snap));
+    if (!duitkuResponse.ok || duitku.statusCode !== '00' || !duitku.paymentUrl) {
+      await db.from('orders')
+        .update({ status: 'cancelled', payment_status: 'failed' })
+        .eq('id', order.id);
 
-if (!snapResponse.ok || !snap.token || !snap.redirect_url) {
-  await db.from('orders')
-    .update({ status: 'cancelled', payment_status: 'failed' })
-    .eq('id', order.id);
+      return json({
+        error: 'Duitku belum berhasil membuat pembayaran.',
+        detail: duitku.statusMessage ?? duitku.Message ?? 'Tidak ada detail dari Duitku.',
+      }, 502);
+    }
 
-  return json({
-  error: 'Midtrans belum berhasil membuat pembayaran.',
-  detail: snap.error_messages ?? snap.message ?? 'Tidak ada detail dari Midtrans.',
-}, 502);
-}
+    await db.from('orders')
+      .update({
+        duitku_reference: duitku.reference,
+        expires_at: new Date(Date.now() + 60 * 60 * 1000).toISOString(),
+      })
+      .eq('id', order.id);
 
-await db.from('orders')
-  .update({
-    midtrans_order_id: order.order_no,
-    snap_token: snap.token,
-    expires_at: snap.expiry_time ?? null,
-  })
-  .eq('id', order.id);
-
-return json({
-  orderNo: order.order_no,
-  total: order.total,
-  redirectUrl: snap.redirect_url,
-}, 201);
+    return json({
+      orderNo: order.order_no,
+      total: order.total,
+      redirectUrl: duitku.paymentUrl,
+    }, 201);
 
   } catch {
     return json({ error: 'Permintaan pesanan tidak valid.' }, 400);
