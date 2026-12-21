@@ -33,13 +33,20 @@ const zona = await getZona();
         <label class="f"><span class="l">Alamat lengkap</span>
           <textarea name="alamat" rows="3" placeholder="Jalan, nomor, gedung, patokan"></textarea>
           <span class="err" id="err-alamat" hidden></span></label>
-        <label class="f"><span class="l">Zona pengiriman</span>
-          <select name="zona">
-            <option value="">Pilih zona</option>
-            {zona.map((z) => <option value={z.id} data-fee={z.fee}>{z.name} (+{rupiah(z.fee)})</option>)}
+
+        <div class="f">
+          <span class="l">Ongkir</span>
+          <select name="zona" style="display:none">
+            {zona.map((z) => <option value={z.id} data-fee={z.fee}>{z.name}</option>)}
           </select>
+          <a class="ongkir-box" href="https://wa.me/6281297983801?text=Halo%20admin%2C%20saya%20mau%20cek%20ongkir"
+             target="_blank" rel="noopener">
+            <span>Konfirmasi ke admin untuk cek ongkir</span>
+            <span aria-hidden="true">↗</span>
+          </a>
           {zona.length === 0 && <span class="err">Zona pengiriman belum diisi di database.</span>}
-          <span class="err" id="err-zona" hidden></span></label>
+          <span class="err" id="err-zona" hidden></span>
+        </div>
       </fieldset>
 
       <fieldset>
@@ -103,14 +110,18 @@ const zona = await getZona();
     for (const k of kolom) if (typeof simpanan[k] === 'string') el(k).value = simpanan[k];
   } catch {}
 
+  // zona dipilih otomatis (utamakan yang ongkirnya 0), setelah draft dipulihkan
+  const pilihZona = el('zona') as unknown as HTMLSelectElement;
+  const gratis = Array.from(pilihZona.options).findIndex((o) => Number(o.dataset.fee) === 0);
+  pilihZona.selectedIndex = Math.max(gratis, 0);
+
   function ringkasan() {
     document.getElementById('daftar')!.innerHTML = items.map((i) => `
       <li><span>${i.qty} x ${esc(i.produk)} <small>${esc(i.varian)}</small></span><span>${rupiah(i.harga * i.qty)}</span></li>`).join('');
-    const opsi = (el('zona') as unknown as HTMLSelectElement).selectedOptions[0];
-    const ongkir = opsi?.dataset.fee ? Number(opsi.dataset.fee) : null;
+    const ongkir = Number(pilihZona.selectedOptions[0]?.dataset.fee ?? 0);
     document.getElementById('sub')!.textContent = rupiah(subtotal());
-    document.getElementById('ongkir')!.textContent = ongkir === null ? 'Pilih zona' : rupiah(ongkir);
-    document.getElementById('total')!.textContent = rupiah(subtotal() + (ongkir ?? 0));
+    document.getElementById('ongkir')!.textContent = ongkir > 0 ? rupiah(ongkir) : 'Konfirmasi admin';
+    document.getElementById('total')!.textContent = rupiah(subtotal() + ongkir);
   }
 
   form.addEventListener('input', () => {
@@ -129,88 +140,83 @@ const zona = await getZona();
     if (val('penerima_nama').length < 3) e.penerima_nama = 'Isi nama penerima.';
     if (!hp(val('penerima_hp'))) e.penerima_hp = 'Isi nomor HP penerima yang valid.';
     if (val('alamat').length < 15) e.alamat = 'Isi alamat selengkap mungkin.';
-    if (!val('zona')) e.zona = 'Pilih zona pengiriman.';
+    if (!val('zona')) e.zona = 'Zona pengiriman belum tersedia, hubungi admin.';
     if (!val('tanggal')) e.tanggal = 'Pilih tanggal kirim.';
     else if (val('tanggal') < hariIni) e.tanggal = 'Tanggal kirim tidak boleh sebelum hari ini.';
     return e;
   }
 
   form.addEventListener('submit', async (ev) => {
-  ev.preventDefault();
+    ev.preventDefault();
 
-  const e = cek();
-  for (const k of kolom) {
-    const box = document.getElementById('err-' + k);
-    if (!box) continue;
-    box.textContent = e[k] ?? '';
-    box.hidden = !e[k];
-    el(k).setAttribute('aria-invalid', String(Boolean(e[k])));
-  }
+    const e = cek();
+    for (const k of kolom) {
+      const box = document.getElementById('err-' + k);
+      if (!box) continue;
+      box.textContent = e[k] ?? '';
+      box.hidden = !e[k];
+      el(k).setAttribute('aria-invalid', String(Boolean(e[k])));
+    }
 
-  const status = document.getElementById('status')!;
-  const pertama = kolom.find((k) => e[k]);
-  if (pertama) {
+    const status = document.getElementById('status')!;
+    const pertama = kolom.find((k) => e[k]);
+    if (pertama) {
+      status.hidden = true;
+      el(pertama).focus();
+      return;
+    }
+
+    const tombol = form.querySelector<HTMLButtonElement>('.kirim')!;
+    tombol.disabled = true;
+    tombol.textContent = 'Menyimpan pesanan…';
     status.hidden = true;
-    el(pertama).focus();
-    return;
-  }
 
-  const tombol = form.querySelector<HTMLButtonElement>('.kirim')!;
-  tombol.disabled = true;
-  tombol.textContent = 'Menyimpan pesanan…';
-  status.hidden = true;
+    try {
+      const response = await fetch('/api/pesanan', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          customer_name: val('pemesan_nama'),
+          customer_phone: val('pemesan_wa'),
+          recipient_name: val('penerima_nama'),
+          recipient_phone: val('penerima_hp'),
+          recipient_address: val('alamat'),
+          delivery_zone_id: val('zona'),
+          delivery_date: val('tanggal'),
+          delivery_slot: val('jam'),
+          card_message: val('ucapan'),
+          notes: val('catatan'),
+          items: items.map((item) => ({
+            variantId: item.variantId,
+            qty: item.qty,
+          })),
+          productNames: Object.fromEntries(
+            items.map((item) => [item.variantId, item.produk])
+          ),
+        }),
+      });
 
-  try {
-    const response = await fetch('/api/pesanan', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        customer_name: val('pemesan_nama'),
-        customer_phone: val('pemesan_wa'),
-        recipient_name: val('penerima_nama'),
-        recipient_phone: val('penerima_hp'),
-        recipient_address: val('alamat'),
-        delivery_zone_id: val('zona'),
-        delivery_date: val('tanggal'),
-        delivery_slot: val('jam'),
-        card_message: val('ucapan'),
-        notes: val('catatan'),
-        items: items.map((item) => ({
-          variantId: item.variantId,
-          qty: item.qty,
-        })),
-        productNames: Object.fromEntries(
-          items.map((item) => [item.variantId, item.produk])
-        ),
-      }),
-    });
+      const hasil = await response.json();
+      if (!response.ok) {
+        const detail = Array.isArray(hasil.detail) ? hasil.detail.join(', ') : hasil.detail;
+        throw new Error([hasil.error, detail].filter(Boolean).join(' — '));
+      }
 
-    const hasil = await response.json();
-    if (!response.ok) {
-  const detail = Array.isArray(hasil.detail)
-    ? hasil.detail.join(', ')
-    : hasil.detail;
+      if (!hasil.redirectUrl) {
+        throw new Error('Link pembayaran belum tersedia.');
+      }
 
-  throw new Error([hasil.error, detail].filter(Boolean).join(' — '));
-}
-
-    if (!hasil.redirectUrl) {
-  throw new Error('Link pembayaran belum tersedia.');
-}
-
-kosongkan();
-localStorage.removeItem(DRAFT);
-window.location.assign(hasil.redirectUrl);
-return;
-
-  } catch (err) {
-    status.textContent =
-      err instanceof Error ? err.message : 'Pesanan gagal disimpan. Coba lagi.';
-    status.hidden = false;
-    tombol.disabled = false;
-    tombol.textContent = 'Buat pesanan';
-  }
-});
+      kosongkan();
+      localStorage.removeItem(DRAFT);
+      window.location.assign(hasil.redirectUrl);
+    } catch (err) {
+      status.textContent =
+        err instanceof Error ? err.message : 'Pesanan gagal disimpan. Coba lagi.';
+      status.hidden = false;
+      tombol.disabled = false;
+      tombol.textContent = 'Buat pesanan';
+    }
+  });
 
   ringkasan();
 </script>
@@ -231,6 +237,8 @@ return;
   input::placeholder, textarea::placeholder { color: #75696a; }
   input:focus, select:focus, textarea:focus { outline: none; border-color: var(--gold); }
   input[aria-invalid='true'], select[aria-invalid='true'], textarea[aria-invalid='true'] { border-color: #ff8a80; }
+  .ongkir-box { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: .75rem .9rem; border: 1px solid var(--garis); background: var(--kartu); color: var(--tinta); text-decoration: none; transition: border-color .25s; }
+  .ongkir-box:hover, .ongkir-box:focus-visible { border-color: var(--gold); }
   .err { display: block; margin-top: .25rem; color: #ff8a80; font-size: .9rem; }
   .bantu { display: block; margin-top: .25rem; color: var(--redup); font-size: .9rem; }
   .kirim { width: 100%; min-height: 3.4rem; border: 0; background: var(--gold); color: var(--black); font: 500 .78rem var(--sans); letter-spacing: .22em; text-transform: uppercase; cursor: pointer; transition: background .3s, transform .3s var(--ease); }
